@@ -1,0 +1,7 @@
+.env
+.cache
+.cache-bootstrap
+chunk.log
+state.json
+__pycache__/
+*.pyc
