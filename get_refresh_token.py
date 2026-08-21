@@ -11,7 +11,7 @@ import os
 
 load_dotenv()
 
-SCOPE = "user-library-read playlist-modify-public playlist-modify-private"
+SCOPE = "user-library-read playlist-modify-public playlist-modify-private ugc-image-upload"
 
 sp_oauth = SpotifyOAuth(
     client_id=os.environ["SPOTIFY_CLIENT_ID"],

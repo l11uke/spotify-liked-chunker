@@ -25,15 +25,29 @@ Repeat playlists in the same season get an escalating sarcastic suffix
 (see OVERFLOW_SUFFIXES) — "Winter 2026", "Winter 2026 (more)", "Winter
 2026 (really? more)", and so on, falling back to a numbered tag once the
 list runs out.
+
+Track order WITHIN each playlist is genre-bucketed: Rock, Alternative,
+Electronic/Dance, Pop, then Other (unclassifiable/no genre data), each
+bucket internally chronological by like-date. This is a rough sort based
+on artist genre tags, NOT real audio analysis — Spotify permanently
+restricted the Audio Features/Analysis endpoints in November 2024, so
+there's no official way to sort by actual heaviness, tempo, or mood.
+Genre tags themselves have also become less reliable since then; treat
+"Other" as an expected bucket for artists with sparse or missing genre
+data, not a bug.
 """
 import os
 import sys
+import io
 import json
+import base64
 import logging
 import argparse
 import smtplib
+import requests
 from email.mime.text import MIMEText
 from datetime import datetime, timedelta, timezone
+from PIL import Image, ImageDraw, ImageFont
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 from dotenv import load_dotenv
@@ -75,7 +89,7 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-SCOPE = "user-library-read playlist-modify-public playlist-modify-private"
+SCOPE = "user-library-read playlist-modify-public playlist-modify-private ugc-image-upload"
 
 
 def get_client() -> spotipy.Spotify:
@@ -111,6 +125,7 @@ def load_state() -> dict:
         "pending": [],         # [{id, uri}] liked but not yet in a playlist
         "season_counts": {},   # "Winter 2026" -> how many playlists created for that label
         "playlists": [],       # [{id, name, tracks: ["Artist – Title", ...]}] every playlist ever created
+        "genre_cache": {},     # artist_id -> [genres], persisted so repeat artists don't re-fetch
     }
 
 
@@ -206,26 +221,200 @@ def next_playlist_name(state: dict, dt: datetime) -> str:
     return f"{label} (seriously, #{idx + 1})"
 
 
-def fetch_track_labels(sp, track_ids: list[str]) -> list[str]:
-    """Batch-resolve track IDs to 'Artist – Title' strings. Spotify's
-    /tracks endpoint takes up to 50 IDs per call."""
-    labels = []
-    for i in range(0, len(track_ids), 50):
-        chunk = track_ids[i:i + 50]
-        result = sp.tracks(chunk)
-        for t in result["tracks"]:
-            if not t:
-                labels.append("(unknown track)")
-                continue
-            artists = ", ".join(a["name"] for a in t["artists"])
-            labels.append(f"{artists} – {t['name']}")
-    return labels
+def fetch_track_details(sp, track_ids: list[str]) -> list[dict]:
+    """Resolve track IDs to {id, label, artist_id}. One request per track —
+    Spotify removed the batch GET /tracks endpoint in Feb 2026, no way
+    around it. artist_id is the primary (first-listed) artist, used for
+    genre-bucket classification."""
+    details = []
+    for track_id in track_ids:
+        try:
+            t = sp.track(track_id)
+        except Exception as e:
+            log.warning("Could not fetch track %s: %s", track_id, e)
+            details.append({"id": track_id, "label": "(unknown track)", "artist_id": None})
+            continue
+        artists = ", ".join(a["name"] for a in t["artists"])
+        artist_id = t["artists"][0]["id"] if t["artists"] else None
+        details.append({"id": track_id, "label": f"{artists} – {t['name']}", "artist_id": artist_id})
+    return details
 
 
-def create_playlist(sp, user_id: str, name: str) -> str:
-    pl = sp.user_playlist_create(user_id, name, public=PLAYLIST_PUBLIC,
-                                  description="Auto-generated batch of liked songs.")
+def get_artist_genres(sp, artist_id: str, cache: dict) -> list[str]:
+    """Cached lookup — artist genre tags. Reliability of this data has
+    degraded since 2024; treat classification below as a rough sort, not
+    ground truth."""
+    if artist_id in cache:
+        return cache[artist_id]
+    try:
+        artist = sp.artist(artist_id)
+        genres = artist.get("genres") or []
+    except Exception as e:
+        log.warning("Could not fetch artist %s: %s", artist_id, e)
+        genres = []
+    cache[artist_id] = genres
+    return genres
+
+
+GENRE_BUCKET_ORDER = ["Rock", "Alternative", "Electronic/Dance", "Pop", "Other"]
+
+
+def classify_bucket(genres: list[str]) -> str:
+    """Rough keyword classification against artist genre tags. 'Other'
+    catches anything unmatched — including artists with no genre data at
+    all, which is common post-2024 — rather than guessing them into the
+    wrong bucket."""
+    text = " ".join(g.lower() for g in genres)
+    if any(k in text for k in ("metal", "punk", "grunge", "rock")):
+        return "Rock"
+    if any(k in text for k in ("indie", "alternative")):
+        return "Alternative"
+    if any(k in text for k in ("edm", "electro", "house", "techno", "trance",
+                                "dubstep", "dance", "drum and bass", "dnb", "idm")):
+        return "Electronic/Dance"
+    if "pop" in text:
+        return "Pop"
+    return "Other"
+
+
+def order_batch_by_genre(sp, batch: list[dict], genre_cache: dict) -> tuple[list[dict], dict]:
+    """Returns (ordered_batch, bucket_counts). ordered_batch items carry
+    id/uri/added_at/label/bucket. Order: GENRE_BUCKET_ORDER, chronological
+    (added_at) as the tiebreaker within each bucket — same tiebreaker as
+    everywhere else in this script."""
+    details = fetch_track_details(sp, [t["id"] for t in batch])
+    detail_by_id = {d["id"]: d for d in details}
+
+    merged = []
+    for t in batch:
+        d = detail_by_id[t["id"]]
+        genres = get_artist_genres(sp, d["artist_id"], genre_cache) if d["artist_id"] else []
+        bucket = classify_bucket(genres)
+        merged.append({**t, "label": d["label"], "bucket": bucket})
+
+    bucket_index = {b: i for i, b in enumerate(GENRE_BUCKET_ORDER)}
+    merged.sort(key=lambda m: (bucket_index[m["bucket"]], m["added_at"]))
+
+    counts: dict[str, int] = {}
+    for m in merged:
+        counts[m["bucket"]] = counts.get(m["bucket"], 0) + 1
+
+    return merged, counts
+
+
+def create_playlist(sp, user_id: str, name: str, description: str) -> str:
+    # spotipy's user_playlist_create() calls POST /users/{id}/playlists,
+    # which Spotify removed in the Feb 2026 API changes (403 Forbidden).
+    # Call the current endpoint directly instead.
+    pl = sp._post("me/playlists", payload={
+        "name": name,
+        "public": PLAYLIST_PUBLIC,
+        "description": description,
+    })
     return pl["id"]
+
+
+# Southern Hemisphere season -> cover art background colour (RGB).
+SEASON_COLORS = {
+    "Summer": (214, 138, 30),   # warm gold
+    "Autumn": (139, 69, 25),    # rust
+    "Winter": (27, 59, 95),     # deep blue
+    "Spring": (46, 111, 64),    # green
+}
+
+_FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",  # Linux / Raspberry Pi OS
+    "C:\\Windows\\Fonts\\arialbd.ttf",                        # Windows
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",     # macOS
+]
+
+
+def _load_font(size: int) -> ImageFont.ImageFont:
+    for path in _FONT_CANDIDATES:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+def generate_cover_image(name: str) -> bytes:
+    """Solid-colour JPEG, colour keyed to the season in the name, playlist
+    name centred and word-wrapped. No external assets needed — this has to
+    run unattended on the Pi with no internet-fetchable images."""
+    size = 640
+    season = next((s for s in SEASON_COLORS if name.startswith(s)), None)
+    bg = SEASON_COLORS.get(season, (60, 60, 60))
+
+    img = Image.new("RGB", (size, size), color=bg)
+    draw = ImageDraw.Draw(img)
+    font = _load_font(54)
+
+    # Word-wrap onto lines that fit within ~90% of the image width.
+    words = name.split(" ")
+    lines, current = [], ""
+    max_width = size * 0.88
+    for word in words:
+        trial = f"{current} {word}".strip()
+        bbox = draw.textbbox((0, 0), trial, font=font)
+        if bbox[2] - bbox[0] <= max_width or not current:
+            current = trial
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+
+    line_heights = [draw.textbbox((0, 0), ln, font=font)[3] for ln in lines]
+    total_height = sum(line_heights) + (len(lines) - 1) * 12
+    y = (size - total_height) / 2
+    for ln, h in zip(lines, line_heights):
+        bbox = draw.textbbox((0, 0), ln, font=font)
+        w = bbox[2] - bbox[0]
+        x = (size - w) / 2
+        draw.text((x, y), ln, font=font, fill=(255, 255, 255))
+        y += h + 12
+
+    buf = io.BytesIO()
+    quality = 90
+    img.save(buf, format="JPEG", quality=quality)
+    # Spotify's 256KB limit — step quality down if a long name pushed us over.
+    while buf.tell() > 256 * 1024 and quality > 40:
+        quality -= 10
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def upload_cover_image(sp, playlist_id: str, image_bytes: bytes) -> None:
+    """This endpoint wants a raw base64 body with Content-Type: image/jpeg
+    — NOT the JSON-wrapped payload spotipy's internal _put() sends for
+    everything else, which is why this bypasses spotipy entirely and uses
+    requests directly. Non-fatal on failure — a missing cover shouldn't
+    abort a playlist that was otherwise created successfully."""
+    try:
+        token = sp.auth_manager.get_access_token(as_dict=False)
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        resp = requests.put(
+            f"https://api.spotify.com/v1/playlists/{playlist_id}/images",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "image/jpeg"},
+            data=b64,
+            timeout=30,
+        )
+        if resp.status_code not in (200, 202):
+            log.warning("Cover image upload failed (%s): %s", resp.status_code, resp.text[:200])
+        else:
+            log.info("Cover image uploaded for playlist %s.", playlist_id)
+    except Exception as e:
+        log.warning("Cover image upload raised an exception: %s", e)
+
+
+def build_description(ordered: list[dict], bucket_counts: dict) -> str:
+    """Liner-notes-style description: date range + genre breakdown, in the
+    order tracks actually appear (GENRE_BUCKET_ORDER)."""
+    dates = [datetime.fromisoformat(m["added_at"].replace("Z", "+00:00")) for m in ordered]
+    start, end = min(dates).strftime("%b %Y"), max(dates).strftime("%b %Y")
+    date_range = start if start == end else f"{start}–{end}"
+    breakdown = ", ".join(f"{bucket_counts[b]} {b}" for b in GENRE_BUCKET_ORDER if bucket_counts.get(b))
+    return f"{len(ordered)} tracks, taped {date_range}. {breakdown}."
 
 
 def process_tracks(sp, user_id: str, state: dict, new_tracks: list[dict]) -> tuple[dict, list[dict]]:
@@ -252,15 +441,25 @@ def process_tracks(sp, user_id: str, state: dict, new_tracks: list[dict]) -> tup
         # actually crossed the threshold and triggered this playlist.
         trigger_dt = datetime.fromisoformat(batch[-1]["added_at"].replace("Z", "+00:00"))
         name = next_playlist_name(state, trigger_dt)
-        playlist_id = create_playlist(sp, user_id, name)
-        sp.playlist_add_items(playlist_id, [t["uri"] for t in batch])
 
-        track_labels = fetch_track_labels(sp, [t["id"] for t in batch])
+        genre_cache = state.setdefault("genre_cache", {})
+        ordered, bucket_counts = order_batch_by_genre(sp, batch, genre_cache)
+        description = build_description(ordered, bucket_counts)
+
+        playlist_id = create_playlist(sp, user_id, name, description)
+        sp.playlist_add_items(playlist_id, [m["uri"] for m in ordered])
+
+        cover_bytes = generate_cover_image(name)
+        upload_cover_image(sp, playlist_id, cover_bytes)
+
+        track_labels = [m["label"] for m in ordered]
         state["playlists"].append({"id": playlist_id, "name": name, "tracks": track_labels})
         newly_created.append({"id": playlist_id, "name": name, "tracks": track_labels})
+        save_state(state)  # save immediately — a crash later in this loop
+                            # must never leave a real playlist untracked
 
-        log.info("Created playlist '%s' (%s) with %d tracks. %d still pending.",
-                  name, playlist_id, len(batch), len(state["pending"]))
+        log.info("Created playlist '%s' (%s) with %d tracks. Buckets: %s. %d still pending.",
+                  name, playlist_id, len(batch), bucket_counts, len(state["pending"]))
 
     return state, newly_created
 
