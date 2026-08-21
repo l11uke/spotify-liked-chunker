@@ -22,9 +22,10 @@ it gets pressed into an actual playlist:
   Electronic/Dance, then Pop. Anything genre data can't place goes last
   rather than getting guessed into the wrong slot.
 - **Named for the moment it was finished**, not the moment you started
-  it — Southern Hemisphere season and year, taken from whichever like
-  actually filled the fifteenth slot. A side that started in May and
-  finished in October is a Spring tape, because that's when it was done.
+  it — year and Southern Hemisphere season, year first, taken from
+  whichever like actually filled the fifteenth slot. A side that started
+  in May and finished in October is a "2026 Spring" tape, because that's
+  when it was done.
 - **A cover, drawn fresh every time** — no stock images, no internet
   fetch, just a colour for the season and the name of the tape stamped
   across it, the way you'd scrawl a title on a cassette label.
@@ -37,13 +38,15 @@ Nothing is ever left half-done. A side isn't pressed until it's full.
 
 ## The honest limits
 
-The genre sequencing is built on Spotify's artist genre tags, not real
-audio analysis — Spotify shut off Audio Features and Audio Analysis API
-access for good in November 2024, so there's no way to sort by actual
-loudness, tempo, or mood anymore, through any official channel. Genre
-tag quality has slipped since then too. Some tracks will land in "Other"
-because the data on that artist simply isn't there, not because the
-sequencing got it wrong. That's a real constraint, not a bug to file.
+The genre sequencing is built on Last.fm's community tag data
+(`artist.getTopTags`), not real audio analysis. Spotify shut off Audio
+Features and Audio Analysis API access for good in November 2024, and by
+2026 its own artist genre field was returning empty for effectively
+everyone — including Beyoncé — so it stopped being usable at all. Last.fm
+tags are crowd-sourced, not a fixed taxonomy, so classification is a
+rough sort, not ground truth. Some tracks will still land in "Other"
+because Last.fm has no tag data for that artist, not because the
+classifier got it wrong.
 
 ## Setup
 
@@ -51,6 +54,10 @@ sequencing got it wrong. That's a real constraint, not a bug to file.
 2. `cp .env.example .env`, fill in `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET`
 3. On a machine with a browser (not the Pi): `python get_refresh_token.py`,
    paste the printed token into `.env` as `SPOTIFY_REFRESH_TOKEN`
+4. Register a free Last.fm API key at
+   https://www.last.fm/api/account/create, put it in `.env` as
+   `LASTFM_API_KEY`. Without it, genre sequencing silently degrades to
+   plain chronological order — nothing breaks, it just doesn't sequence.
 4. **Preview first** — read-only, creates nothing, shows how your liked
    songs would batch:
    ```

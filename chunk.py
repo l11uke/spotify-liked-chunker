@@ -22,7 +22,7 @@ May through October gets named for whichever season the 15th track landed
 in. Summer = Dec/Jan/Feb, Autumn = Mar/Apr/May, Winter = Jun/Jul/Aug,
 Spring = Sep/Oct/Nov.
 Repeat playlists in the same season get an escalating sarcastic suffix
-(see OVERFLOW_SUFFIXES) — "Winter 2026", "Winter 2026 (more)", "Winter
+(see OVERFLOW_SUFFIXES) — "2026 Winter", "2026 Winter (more)", "2026
 2026 (really? more)", and so on, falling back to a numbered tag once the
 list runs out.
 
@@ -61,6 +61,7 @@ BATCH_SIZE = int(os.environ.get("BATCH_SIZE", 15))
 LOOKBACK_YEARS = float(os.environ.get("LOOKBACK_YEARS", 2.5))
 PLAYLIST_PUBLIC = os.environ.get("PLAYLIST_PUBLIC", "false").lower() == "true"
 EXCLUDED_SEASONS = {s.strip() for s in os.environ.get("EXCLUDED_SEASONS", "").split(",") if s.strip()}
+LASTFM_API_KEY = os.environ.get("LASTFM_API_KEY", "")
 
 SEASONS = {
     12: "Summer", 1: "Summer", 2: "Summer",
@@ -123,7 +124,7 @@ def load_state() -> dict:
     return {
         "processed_ids": [],   # every track ID ever pulled in, batched or still pending
         "pending": [],         # [{id, uri}] liked but not yet in a playlist
-        "season_counts": {},   # "Winter 2026" -> how many playlists created for that label
+        "season_counts": {},   # "2026 Winter" -> how many playlists created for that label
         "playlists": [],       # [{id, name, tracks: ["Artist – Title", ...]}] every playlist ever created
         "genre_cache": {},     # artist_id -> [genres], persisted so repeat artists don't re-fetch
     }
@@ -141,7 +142,7 @@ def fetch_saved_tracks_page(sp, limit=50, offset=0):
 
 
 def season_label(dt: datetime) -> str:
-    return f"{SEASONS[dt.month]} {dt.year}"
+    return f"{dt.year} {SEASONS[dt.month]}"
 
 
 def fetch_all_within_lookback(sp, years: float) -> list[dict]:
@@ -222,55 +223,74 @@ def next_playlist_name(state: dict, dt: datetime) -> str:
 
 
 def fetch_track_details(sp, track_ids: list[str]) -> list[dict]:
-    """Resolve track IDs to {id, label, artist_id}. One request per track —
-    Spotify removed the batch GET /tracks endpoint in Feb 2026, no way
-    around it. artist_id is the primary (first-listed) artist, used for
-    genre-bucket classification."""
+    """Resolve track IDs to {id, label, artist_name}. One request per
+    track — Spotify removed the batch GET /tracks endpoint in Feb 2026, no
+    way around it. artist_name is the primary (first-listed) artist, used
+    to query Last.fm for genre tags — Spotify's own artist genres field
+    has returned empty for effectively everyone since late 2024."""
     details = []
     for track_id in track_ids:
         try:
             t = sp.track(track_id)
         except Exception as e:
             log.warning("Could not fetch track %s: %s", track_id, e)
-            details.append({"id": track_id, "label": "(unknown track)", "artist_id": None})
+            details.append({"id": track_id, "label": "(unknown track)", "artist_name": None})
             continue
         artists = ", ".join(a["name"] for a in t["artists"])
-        artist_id = t["artists"][0]["id"] if t["artists"] else None
-        details.append({"id": track_id, "label": f"{artists} – {t['name']}", "artist_id": artist_id})
+        artist_name = t["artists"][0]["name"] if t["artists"] else None
+        details.append({"id": track_id, "label": f"{artists} – {t['name']}", "artist_name": artist_name})
     return details
 
 
-def get_artist_genres(sp, artist_id: str, cache: dict) -> list[str]:
-    """Cached lookup — artist genre tags. Reliability of this data has
-    degraded since 2024; treat classification below as a rough sort, not
-    ground truth."""
-    if artist_id in cache:
-        return cache[artist_id]
+def get_artist_tags_lastfm(artist_name: str, cache: dict) -> list[str]:
+    """Cached lookup against Last.fm's artist.getTopTags — community tags,
+    not an authoritative genre taxonomy, but it's a live, populated data
+    source, which Spotify's own artist genres field no longer reliably is.
+    Cache key is the artist name (Last.fm has no concept of Spotify IDs)."""
+    key = artist_name.lower()
+    if key in cache:
+        return cache[key]
+    if not LASTFM_API_KEY:
+        log.warning("LASTFM_API_KEY not set — skipping genre lookup for %s.", artist_name)
+        cache[key] = []
+        return []
     try:
-        artist = sp.artist(artist_id)
-        genres = artist.get("genres") or []
+        resp = requests.get(
+            "https://ws.audioscrobbler.com/2.0/",
+            params={
+                "method": "artist.gettoptags",
+                "artist": artist_name,
+                "api_key": LASTFM_API_KEY,
+                "format": "json",
+            },
+            timeout=15,
+        )
+        data = resp.json()
+        tags = data.get("toptags", {}).get("tag", [])
+        # Only keep tags with meaningful count — Last.fm returns long tails
+        # of near-noise single-vote tags that add nothing to classification.
+        names = [t["name"] for t in tags if isinstance(t, dict) and t.get("count", 0) >= 10]
     except Exception as e:
-        log.warning("Could not fetch artist %s: %s", artist_id, e)
-        genres = []
-    cache[artist_id] = genres
-    return genres
+        log.warning("Last.fm lookup failed for %s: %s", artist_name, e)
+        names = []
+    cache[key] = names
+    return names
 
 
 GENRE_BUCKET_ORDER = ["Rock", "Alternative", "Electronic/Dance", "Pop", "Other"]
 
 
-def classify_bucket(genres: list[str]) -> str:
-    """Rough keyword classification against artist genre tags. 'Other'
-    catches anything unmatched — including artists with no genre data at
-    all, which is common post-2024 — rather than guessing them into the
-    wrong bucket."""
-    text = " ".join(g.lower() for g in genres)
+def classify_bucket(tags: list[str]) -> str:
+    """Rough keyword classification against Last.fm community tags.
+    'Other' catches anything unmatched, including artists Last.fm has no
+    tag data for at all."""
+    text = " ".join(t.lower() for t in tags)
     if any(k in text for k in ("metal", "punk", "grunge", "rock")):
         return "Rock"
     if any(k in text for k in ("indie", "alternative")):
         return "Alternative"
     if any(k in text for k in ("edm", "electro", "house", "techno", "trance",
-                                "dubstep", "dance", "drum and bass", "dnb", "idm")):
+                                "dubstep", "drum and bass", "dnb", "idm")):
         return "Electronic/Dance"
     if "pop" in text:
         return "Pop"
@@ -288,8 +308,8 @@ def order_batch_by_genre(sp, batch: list[dict], genre_cache: dict) -> tuple[list
     merged = []
     for t in batch:
         d = detail_by_id[t["id"]]
-        genres = get_artist_genres(sp, d["artist_id"], genre_cache) if d["artist_id"] else []
-        bucket = classify_bucket(genres)
+        tags = get_artist_tags_lastfm(d["artist_name"], genre_cache) if d["artist_name"] else []
+        bucket = classify_bucket(tags)
         merged.append({**t, "label": d["label"], "bucket": bucket})
 
     bucket_index = {b: i for i, b in enumerate(GENRE_BUCKET_ORDER)}
@@ -341,7 +361,9 @@ def generate_cover_image(name: str) -> bytes:
     name centred and word-wrapped. No external assets needed — this has to
     run unattended on the Pi with no internet-fetchable images."""
     size = 640
-    season = next((s for s in SEASON_COLORS if name.startswith(s)), None)
+    # Year comes first in the name now, so check for the season word
+    # anywhere rather than assuming it's the prefix.
+    season = next((s for s in SEASON_COLORS if s in name), None)
     bg = SEASON_COLORS.get(season, (60, 60, 60))
 
     img = Image.new("RGB", (size, size), color=bg)
@@ -545,7 +567,7 @@ def preview_distribution(sp, years: float) -> None:
     in_scope.sort()  # oldest first, same as the real batching order
 
     def sort_key(label):
-        season, year = label.rsplit(" ", 1)
+        year, season = label.split(" ", 1)
         order = {"Summer": 0, "Autumn": 1, "Winter": 2, "Spring": 3}
         return (int(year), order[season])
 
