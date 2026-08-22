@@ -14,13 +14,14 @@ State is track-ID based (not date based) so it's safe against two tracks
 liked in the same second, and safe to re-run after a partial failure —
 already-processed IDs are never reprocessed.
 
-Playlists are named by Southern Hemisphere season + year of the ADDED_AT
-of the 15th track in the batch — i.e. whichever like actually crossed the
+Playlists are named by hemisphere-aware season + year of the ADDED_AT of
+the 15th track in the batch — i.e. whichever like actually crossed the
 threshold and triggered the playlist's creation, NOT the date the script
-happened to run. Batches are formed oldest-liked-first, so a run spanning
-May through October gets named for whichever season the 15th track landed
-in. Summer = Dec/Jan/Feb, Autumn = Mar/Apr/May, Winter = Jun/Jul/Aug,
-Spring = Sep/Oct/Nov.
+happened to run. Hemisphere is auto-detected from the Spotify account's
+country field (override with HEMISPHERE env var) — see
+resolve_hemisphere(). Batches are formed oldest-liked-first, so a run
+spanning May through October gets named for whichever season the 15th
+track landed in.
 Repeat playlists in the same season get an escalating sarcastic suffix
 (see OVERFLOW_SUFFIXES) — "2026 Winter", "2026 Winter (more)", "2026
 2026 (really? more)", and so on, falling back to a numbered tag once the
@@ -54,6 +55,25 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Tallies external-call health across a single run, reset at the top of
+# main(). Populated by the try/except blocks already present around every
+# Spotify/Last.fm call — see record_ok()/record_fail() below.
+RUN_STATS = {
+    "spotify_ok": 0, "spotify_fail": 0,
+    "lastfm_ok": 0, "lastfm_fail": 0,
+    "errors": [],  # [(context, exception_str), ...]
+}
+
+
+def record_ok(kind: str) -> None:
+    RUN_STATS[f"{kind}_ok"] += 1
+
+
+def record_fail(kind: str, context: str, exc: Exception) -> None:
+    RUN_STATS[f"{kind}_fail"] += 1
+    RUN_STATS["errors"].append((context, str(exc)))
+
+
 BASE_DIR = os.path.dirname(__file__)
 STATE_PATH = os.path.join(BASE_DIR, "state.json")
 LOG_PATH = os.path.join(BASE_DIR, "chunk.log")
@@ -63,12 +83,34 @@ PLAYLIST_PUBLIC = os.environ.get("PLAYLIST_PUBLIC", "false").lower() == "true"
 EXCLUDED_SEASONS = {s.strip() for s in os.environ.get("EXCLUDED_SEASONS", "").split(",") if s.strip()}
 LASTFM_API_KEY = os.environ.get("LASTFM_API_KEY", "")
 
-SEASONS = {
+SEASONS_SOUTH = {
     12: "Summer", 1: "Summer", 2: "Summer",
     3: "Autumn", 4: "Autumn", 5: "Autumn",
     6: "Winter", 7: "Winter", 8: "Winter",
     9: "Spring", 10: "Spring", 11: "Spring",
 }
+SEASONS_NORTH = {
+    12: "Winter", 1: "Winter", 2: "Winter",
+    3: "Spring", 4: "Spring", 5: "Spring",
+    6: "Summer", 7: "Summer", 8: "Summer",
+    9: "Autumn", 10: "Autumn", 11: "Autumn",
+}
+
+# ISO 3166-1 alpha-2 codes for countries substantially in the Southern
+# Hemisphere. Countries straddling the equator (Ecuador, Indonesia, DR
+# Congo, Kenya, etc.) are approximated to whichever side holds most of
+# their population — this is a rough default, not a precise geographic
+# determination. HEMISPHERE env var overrides this entirely.
+SOUTHERN_HEMISPHERE_COUNTRIES = frozenset({
+    "AU", "NZ", "FJ", "PG", "SB", "VU", "WS", "TO", "NC", "TL",
+    "ZA", "NA", "BW", "ZW", "ZM", "MZ", "MG", "LS", "SZ", "MW", "AO", "TZ",
+    "AR", "BR", "CL", "UY", "PY", "BO", "PE", "EC",
+    "ID", "CD",
+})
+
+# Set once, near the start of main(), before any season_label() calls —
+# see resolve_hemisphere().
+HEMISPHERE = "south"
 
 # Escalating sarcasm for repeat playlists in the same season. Index 0
 # applies to the second playlist, index 1 to the third, and so on. Once
@@ -138,11 +180,37 @@ def save_state(state: dict) -> None:
 
 
 def fetch_saved_tracks_page(sp, limit=50, offset=0):
-    return sp.current_user_saved_tracks(limit=limit, offset=offset)
+    result = sp.current_user_saved_tracks(limit=limit, offset=offset)
+    record_ok("spotify")
+    return result
 
 
 def season_label(dt: datetime) -> str:
-    return f"{dt.year} {SEASONS[dt.month]}"
+    seasons = SEASONS_SOUTH if HEMISPHERE == "south" else SEASONS_NORTH
+    return f"{dt.year} {seasons[dt.month]}"
+
+
+def resolve_hemisphere(sp) -> None:
+    """Sets the module-level HEMISPHERE. HEMISPHERE env var (north/south)
+    takes precedence — useful since Spotify account country doesn't always
+    match where someone actually lives. Otherwise uses the account's
+    country field, already fetched via sp.current_user() elsewhere in this
+    script, so this costs no extra API call beyond that."""
+    global HEMISPHERE
+    override = os.environ.get("HEMISPHERE", "").strip().lower()
+    if override in ("north", "south"):
+        HEMISPHERE = override
+        log.info("Hemisphere set via HEMISPHERE env override: %s", HEMISPHERE)
+        return
+    try:
+        country = sp.current_user().get("country", "")
+        record_ok("spotify")
+    except Exception as e:
+        record_fail("spotify", "resolve_hemisphere: current_user", e)
+        log.warning("Could not read account country (%s) — defaulting to Southern Hemisphere.", e)
+        country = ""
+    HEMISPHERE = "south" if country in SOUTHERN_HEMISPHERE_COUNTRIES else "north"
+    log.info("Hemisphere detected as %s (Spotify account country: %s)", HEMISPHERE, country or "unknown")
 
 
 def fetch_all_within_lookback(sp, years: float) -> list[dict]:
@@ -232,7 +300,9 @@ def fetch_track_details(sp, track_ids: list[str]) -> list[dict]:
     for track_id in track_ids:
         try:
             t = sp.track(track_id)
+            record_ok("spotify")
         except Exception as e:
+            record_fail("spotify", f"fetch_track_details: track {track_id}", e)
             log.warning("Could not fetch track %s: %s", track_id, e)
             details.append({"id": track_id, "label": "(unknown track)", "artist_name": None})
             continue
@@ -270,7 +340,9 @@ def get_artist_tags_lastfm(artist_name: str, cache: dict) -> list[str]:
         # Only keep tags with meaningful count — Last.fm returns long tails
         # of near-noise single-vote tags that add nothing to classification.
         names = [t["name"] for t in tags if isinstance(t, dict) and t.get("count", 0) >= 10]
+        record_ok("lastfm")
     except Exception as e:
+        record_fail("lastfm", f"get_artist_tags_lastfm: {artist_name}", e)
         log.warning("Last.fm lookup failed for %s: %s", artist_name, e)
         names = []
     cache[key] = names
@@ -331,6 +403,7 @@ def create_playlist(sp, user_id: str, name: str, description: str) -> str:
         "public": PLAYLIST_PUBLIC,
         "description": description,
     })
+    record_ok("spotify")
     return pl["id"]
 
 
@@ -422,10 +495,14 @@ def upload_cover_image(sp, playlist_id: str, image_bytes: bytes) -> None:
             timeout=30,
         )
         if resp.status_code not in (200, 202):
+            record_fail("spotify", f"upload_cover_image: playlist {playlist_id}",
+                        Exception(f"HTTP {resp.status_code}: {resp.text[:200]}"))
             log.warning("Cover image upload failed (%s): %s", resp.status_code, resp.text[:200])
         else:
+            record_ok("spotify")
             log.info("Cover image uploaded for playlist %s.", playlist_id)
     except Exception as e:
+        record_fail("spotify", f"upload_cover_image: playlist {playlist_id}", e)
         log.warning("Cover image upload raised an exception: %s", e)
 
 
@@ -470,13 +547,15 @@ def process_tracks(sp, user_id: str, state: dict, new_tracks: list[dict]) -> tup
 
         playlist_id = create_playlist(sp, user_id, name, description)
         sp.playlist_add_items(playlist_id, [m["uri"] for m in ordered])
+        record_ok("spotify")
 
         cover_bytes = generate_cover_image(name)
         upload_cover_image(sp, playlist_id, cover_bytes)
 
         track_labels = [m["label"] for m in ordered]
-        state["playlists"].append({"id": playlist_id, "name": name, "tracks": track_labels})
-        newly_created.append({"id": playlist_id, "name": name, "tracks": track_labels})
+        record = {"id": playlist_id, "name": name, "tracks": track_labels, "buckets": bucket_counts}
+        state["playlists"].append(record)
+        newly_created.append(record)
         save_state(state)  # save immediately — a crash later in this loop
                             # must never leave a real playlist untracked
 
@@ -507,15 +586,54 @@ def send_email(subject: str, body: str) -> None:
         log.error("Failed to send email: %s", e)
 
 
-def build_notification_email(newly_created: list[dict]) -> tuple[str, str]:
+def build_run_report(run_type: str, newly_created: list[dict], state: dict,
+                      new_track_count: int, crashed: bool = False,
+                      crash_summary: str = "") -> tuple[str, str]:
+    """Always builds a full run report — every run now emails one,
+    success or failure, not just runs that created a playlist. Covers:
+    playlists made this run (with genre bucket breakdown and full track
+    listing), overall totals, Spotify/Last.fm call health, and any errors
+    logged during the run via record_fail()."""
     n = len(newly_created)
-    subject = f"Liked Songs chunker: {n} new playlist{'s' if n != 1 else ''} created"
-    lines = [f"{n} playlist(s) created this run:\n"]
-    for pl in newly_created:
-        lines.append(f"\n{pl['name']}  ({len(pl['tracks'])} tracks)")
-        lines.append(f"https://open.spotify.com/playlist/{pl['id']}")
-        for t in pl["tracks"]:
-            lines.append(f"  - {t}")
+    status = "FAILED" if crashed else "OK"
+    subject = f"Liked Songs chunker [{status}]: {n} playlist{'s' if n != 1 else ''}, {run_type} run"
+
+    lines = [f"Status: {status}", f"Run type: {run_type}"]
+    if crashed:
+        lines.append(f"\nRun crashed: {crash_summary}")
+        lines.append("Everything below reflects what completed before the crash.")
+
+    lines.append(f"\nNew tracks found this run: {new_track_count}")
+    lines.append(f"Playlists created this run: {n}")
+    lines.append(f"Total playlists to date: {sum(1 for _ in state.get('playlists', []))}")
+    lines.append(f"Tracks still pending (not yet 15): {len(state.get('pending', []))}")
+
+    lines.append(f"\nSpotify API: {RUN_STATS['spotify_ok']} ok, {RUN_STATS['spotify_fail']} failed")
+    lines.append(f"Last.fm API: {RUN_STATS['lastfm_ok']} ok, {RUN_STATS['lastfm_fail']} failed")
+
+    if RUN_STATS["errors"]:
+        lines.append(f"\nErrors this run ({len(RUN_STATS['errors'])}):")
+        for context, exc in RUN_STATS["errors"][:30]:  # cap — a bad run
+                                                         # shouldn't produce
+                                                         # an unreadable email
+            lines.append(f"  - {context}: {exc}")
+        if len(RUN_STATS["errors"]) > 30:
+            lines.append(f"  ... and {len(RUN_STATS['errors']) - 30} more (see chunk.log on the Pi)")
+
+    if newly_created:
+        lines.append(f"\n{'—' * 40}\nPlaylists created this run:")
+        for pl in newly_created:
+            lines.append(f"\n{pl['name']}  ({len(pl['tracks'])} tracks)")
+            lines.append(f"https://open.spotify.com/playlist/{pl['id']}")
+            buckets = pl.get("buckets", {})
+            if buckets:
+                breakdown = ", ".join(f"{buckets[b]} {b}" for b in GENRE_BUCKET_ORDER if buckets.get(b))
+                lines.append(f"Buckets: {breakdown}")
+            for t in pl["tracks"]:
+                lines.append(f"  - {t}")
+    else:
+        lines.append("\nNo playlists created this run.")
+
     return subject, "\n".join(lines)
 
 
@@ -528,6 +646,10 @@ def list_playlists(state: dict) -> None:
     for pl in state["playlists"]:
         print(f"\n{pl['name']}  ({len(pl['tracks'])} tracks)")
         print(f"https://open.spotify.com/playlist/{pl['id']}")
+        buckets = pl.get("buckets", {})
+        if buckets:
+            breakdown = ", ".join(f"{buckets[b]} {b}" for b in GENRE_BUCKET_ORDER if buckets.get(b))
+            print(f"Buckets: {breakdown}")
         for t in pl["tracks"]:
             print(f"  - {t}")
     print()
@@ -568,7 +690,8 @@ def preview_distribution(sp, years: float) -> None:
 
     def sort_key(label):
         year, season = label.split(" ", 1)
-        order = {"Summer": 0, "Autumn": 1, "Winter": 2, "Spring": 3}
+        order = ({"Summer": 0, "Autumn": 1, "Winter": 2, "Spring": 3} if HEMISPHERE == "south"
+                  else {"Winter": 0, "Spring": 1, "Summer": 2, "Autumn": 3})
         return (int(year), order[season])
 
     if excluded_counts:
@@ -613,33 +736,63 @@ def main():
         return
 
     sp = get_client()
+    resolve_hemisphere(sp)
 
     if args.preview:
         preview_distribution(sp, LOOKBACK_YEARS)
         return
 
-    user_id = sp.current_user()["id"]
+    # Everything from here on is "the run" — always produces an email
+    # report, success or crash, per-run stats reset fresh each time.
+    run_type = "bootstrap" if args.bootstrap else "incremental"
+    RUN_STATS["spotify_ok"] = RUN_STATS["spotify_fail"] = 0
+    RUN_STATS["lastfm_ok"] = RUN_STATS["lastfm_fail"] = 0
+    RUN_STATS["errors"] = []
+
     state = load_state()
+    newly_created = []
+    new_track_count = 0
+    crashed = False
+    crash_summary = ""
 
-    if args.bootstrap:
-        log.info("Bootstrap: fetching liked tracks from the last %s years...", LOOKBACK_YEARS)
-        tracks = fetch_all_within_lookback(sp, LOOKBACK_YEARS)
-        log.info("Found %d tracks to chunk.", len(tracks))
-    else:
-        processed = set(state["processed_ids"])
-        log.info("Incremental: fetching tracks liked since last run...")
-        tracks = fetch_new_since(sp, processed)
-        log.info("Found %d new tracks.", len(tracks))
+    try:
+        user_id = sp.current_user()["id"]
+        record_ok("spotify")
 
-    state, newly_created = process_tracks(sp, user_id, state, tracks)
-    save_state(state)
-    total_playlists = sum(state["season_counts"].values())
-    log.info("Done. %d total tracks processed, %d playlists so far, %d pending.",
-              len(state["processed_ids"]), total_playlists, len(state["pending"]))
+        if args.bootstrap:
+            log.info("Bootstrap: fetching liked tracks from the last %s years...", LOOKBACK_YEARS)
+            tracks = fetch_all_within_lookback(sp, LOOKBACK_YEARS)
+            log.info("Found %d tracks to chunk.", len(tracks))
+        else:
+            processed = set(state["processed_ids"])
+            log.info("Incremental: fetching tracks liked since last run...")
+            tracks = fetch_new_since(sp, processed)
+            log.info("Found %d new tracks.", len(tracks))
+        new_track_count = len(tracks)
 
-    if newly_created:
-        subject, body = build_notification_email(newly_created)
-        send_email(subject, body)
+        state, newly_created = process_tracks(sp, user_id, state, tracks)
+        save_state(state)
+        total_playlists = sum(state["season_counts"].values())
+        log.info("Done. %d total tracks processed, %d playlists so far, %d pending.",
+                  len(state["processed_ids"]), total_playlists, len(state["pending"]))
+    except Exception as e:
+        crashed = True
+        crash_summary = f"{type(e).__name__}: {e}"
+        log.exception("Run crashed: %s", crash_summary)
+        # process_tracks saves state after every playlist it completes, so
+        # reload to report accurately on whatever made it to disk before
+        # the crash, rather than the in-memory state at the point of failure.
+        try:
+            state = load_state()
+        except Exception:
+            pass
+
+    subject, body = build_run_report(run_type, newly_created, state, new_track_count,
+                                      crashed=crashed, crash_summary=crash_summary)
+    send_email(subject, body)
+
+    if crashed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

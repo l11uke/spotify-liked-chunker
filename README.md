@@ -11,6 +11,12 @@ costume.
 This script does that ritual to your Spotify Liked Songs, on autopilot,
 once a month.
 
+This was built assuming you have a Raspberry Pi (or similar always-on
+box) sitting on your local network to run the cron job. Nothing about
+the core logic requires a Pi specifically — any machine that stays on
+and can run Python monthly works — but the setup steps below and the
+cron line assume that's what you're deploying to.
+
 ## What it actually does
 
 Every time it runs, it looks at what you've liked since the last run and
@@ -47,6 +53,17 @@ tags are crowd-sourced, not a fixed taxonomy, so classification is a
 rough sort, not ground truth. Some tracks will still land in "Other"
 because Last.fm has no tag data for that artist, not because the
 classifier got it wrong.
+
+## Hemisphere
+
+Season naming defaults to whichever hemisphere your Spotify account's
+country field implies (a small lookup table of Southern Hemisphere
+country codes — Australia, New Zealand, South Africa, most of South
+America, and so on — everything else defaults Northern). Countries that
+straddle the equator are approximated, not exact. If the account country
+doesn't match where you actually live, or the auto-detection guesses
+wrong, set `HEMISPHERE=north` or `HEMISPHERE=south` in `.env` to override
+it outright.
 
 ## Setup
 
@@ -98,9 +115,32 @@ warning, doesn't stop the run).
 ## Email notifications
 
 Set `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, and `TO_EMAIL` in `.env` and
-you'll get an email whenever a side finishes — name, Spotify link, and
-the full track listing, in running order. No side finished that run, no
-email. Leave any of the three blank to switch it off entirely.
+every run sends a report — not just runs that finish a side. Each email
+covers: any playlists created this run (name, Spotify link, genre bucket
+breakdown, full track listing in running order), totals to date, and a
+health tally of Spotify and Last.fm API calls for that run. If a run
+crashes partway through, you still get an email — subject line flagged
+`[FAILED]`, with what actually completed before the crash and the error
+that caused it. A run going silent forever, with no signal anything broke,
+is worse than an email you sometimes skim past. Leave any of the three
+env vars blank to switch email off entirely — the run still happens,
+you just won't hear about it.
+
+## Known gaps and dependencies
+
+**No retry or backoff.** A Last.fm rate limit and a genuinely tagless artist produce the same outcome — logged warning, track lands in "Other." Fine at personal-library scale. At a much larger one, a rate-limited burst could misclassify a run of tracks with no way to tell after the fact.
+
+**Private Spotify API workarounds.** `create_playlist` and the cover art upload call `spotipy`'s internal methods directly (`sp._post`, `sp._get`, `sp.auth_manager`), because Spotify's February 2026 API changes broke the public wrapper methods. `requirements.txt` allows any `spotipy>=2.24.0` — a future `spotipy` release changing those internals could break this differently on a fresh install. Pin to the exact working version if that ever happens.
+
+**Untested at large-library scale.** Bootstrap has only run against a library producing 5 playlists. No throttling between playlist creations — a much bigger backlog could create dozens in one run with no pacing, and the resulting email would be long.
+
+**UTC season boundaries.** A track liked right at a season's edge in local time could land in the adjacent season by a few hours, since `added_at` is compared in UTC. Negligible close to UTC, more visible far from it.
+
+**Hemisphere country list is manually curated**, not an authoritative ISO reference. Real gaps are likely for less common Spotify account countries — override with `HEMISPHERE` if yours guesses wrong.
+
+**Spotify Developer app quota.** Each person running this needs their own Spotify Developer app and refresh token. A single app caps at 25 users before Spotify requires a quota extension request — sharing one app across a friend group doesn't scale past that.
+
+**Setup assumes some technical comfort.** Registering a Spotify Developer app, running a script from a terminal, and setting up cron aren't explained from scratch here — this was written for someone already comfortable with that, not a general audience.
 
 ## State
 
