@@ -65,6 +65,14 @@ doesn't match where you actually live, or the auto-detection guesses
 wrong, set `HEMISPHERE=north` or `HEMISPHERE=south` in `.env` to override
 it outright.
 
+**This needs the `user-read-private` scope** — without it, Spotify
+returns an empty country field and auto-detection can't work at all. If
+your refresh token predates this scope, the log will show a warning
+saying so; re-run `get_refresh_token.py` for a new one, or just set
+`HEMISPHERE` explicitly in `.env` and skip re-authing. Empty country
+data defaults to Southern Hemisphere rather than silently guessing
+Northern — a wrong default should be loud, not quiet.
+
 ## Setup
 
 1. `pip install -r requirements.txt` (or `pip install -r requirements.txt --break-system-packages` on the Pi)

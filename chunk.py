@@ -132,7 +132,7 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-SCOPE = "user-library-read playlist-modify-public playlist-modify-private ugc-image-upload"
+SCOPE = "user-library-read playlist-modify-public playlist-modify-private ugc-image-upload user-read-private"
 
 
 def get_client() -> spotipy.Spotify:
@@ -209,8 +209,21 @@ def resolve_hemisphere(sp) -> None:
         record_fail("spotify", "resolve_hemisphere: current_user", e)
         log.warning("Could not read account country (%s) — defaulting to Southern Hemisphere.", e)
         country = ""
+
+    if not country:
+        # Empty country usually means the refresh token predates the
+        # user-read-private scope this needs — see README. Defaulting to
+        # South rather than falling through to the "not in the list"
+        # North default, since a silent wrong guess here is worse than an
+        # explicit warning.
+        HEMISPHERE = "south"
+        log.warning("Spotify account country is empty — refresh token may be missing the "
+                    "user-read-private scope (re-run get_refresh_token.py to fix). "
+                    "Defaulting to Southern Hemisphere; set HEMISPHERE in .env to override.")
+        return
+
     HEMISPHERE = "south" if country in SOUTHERN_HEMISPHERE_COUNTRIES else "north"
-    log.info("Hemisphere detected as %s (Spotify account country: %s)", HEMISPHERE, country or "unknown")
+    log.info("Hemisphere detected as %s (Spotify account country: %s)", HEMISPHERE, country)
 
 
 def fetch_all_within_lookback(sp, years: float) -> list[dict]:
