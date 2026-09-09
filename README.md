@@ -17,6 +17,11 @@ the core logic requires a Pi specifically — any machine that stays on
 and can run Python monthly works — but the setup steps below and the
 cron line assume that's what you're deploying to.
 
+This was inspired by [Zan Rowe's curated public playlists](https://data3.lightning.force.com/lightning/r/Report/00OMo00000GAJ3NMAX/view?fv0=701Mo00001M31FL).  I was amazed 
+that she was creating playlists, and i was too lazy to do the same, but
+I was "liking songs" over time.  Why not create playlists for every 15 
+liked songs! - it is a snapshot of that period.
+
 ## What it actually does
 
 Every time it runs, it looks at what you've liked since the last run and
